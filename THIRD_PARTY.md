@@ -6,7 +6,7 @@
 - Role: host source tree presented at `/testbed`
 - License: BSD 3-Clause
 
-The snapshot contains all 208 ordinary tracked files from the signed release
+The snapshot contains all 208 ordinary tracked files from the exact release
 commit.
 
 ## APBS 3.4.1

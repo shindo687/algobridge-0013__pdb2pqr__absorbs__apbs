@@ -1,0 +1,10 @@
+{
+  "algorithm": "uniform-grid linearized Poisson-Boltzmann finite-volume solve with Jacobi-preconditioned conjugate gradients",
+  "authoring_state": "candidate",
+  "donor": "APBS 3.4.1",
+  "host": "PDB2PQR 3.7.1",
+  "id": "ALGOBRIDGE-0013",
+  "oracle_reference": "locked official APBS 3.4.1 Linux release",
+  "scope": "orthogonal odd grids up to 65^3 after APBS map and Debye-Huckel boundary construction",
+  "status": "candidate"
+}
