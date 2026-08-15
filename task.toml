@@ -10,7 +10,7 @@ keywords = ["workflow-algorithm-bench", "algorithm-migration", "pdb2pqr", "apbs"
 [metadata]
 difficulty = "expert"
 category = "workflow-algorithm-bench"
-authoring_state = "candidate"
+authoring_state = "accepted"
 tags = ["computational-chemistry", "finite-volume", "single-step", "separate-verifier", "no-network"]
 
 [verifier]
