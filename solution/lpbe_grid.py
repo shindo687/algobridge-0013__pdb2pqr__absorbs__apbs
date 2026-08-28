@@ -1,6 +1,6 @@
 """Clean-room uniform-grid LPBE finite-volume solver for PDB2PQR."""
 
-from __future__ import annotations
+from __future__ import print_function
 
 import math
 
@@ -12,9 +12,17 @@ KB_SI = 1.3806581e-23
 NA = 6.0221367e23
 
 
+def _grid_size(dims):
+    """Python 3.6-compatible replacement for ``math.prod(dims)``."""
+    size = 1
+    for value in dims:
+        size *= value
+    return size
+
+
 def _array(packet, name, dims, *, positive=False, unit_interval=False):
     values = np.asarray(packet.get(name), dtype=np.float64)
-    if values.ndim != 1 or values.size != math.prod(dims):
+    if values.ndim != 1 or values.size != _grid_size(dims):
         raise ValueError(f"{name} must be a flat grid array")
     if not np.all(np.isfinite(values)):
         raise ValueError(f"{name} contains a non-finite value")
@@ -150,5 +158,138 @@ def solve_lpbe(packet):
             "absolute_residual": absolute,
             "relative_residual": relative,
             "residual_history": history,
+        },
+    }
+
+
+def _assemble_lpbe_operator(packet):
+    """Build the same interior operator used by :func:`solve_lpbe`.
+
+    This helper is private to the JVP extension.  It deliberately repeats the
+    finite-volume coefficient construction instead of inspecting a returned
+    potential, so the tangent solve has the same packet semantics and boundary
+    convention as the primal solve.
+    """
+    dims, spacing, arrays = _validate(packet)
+    nx, ny, nz = dims
+    hx, hy, hz = spacing
+    ex, ey, ez = arrays["diel_x"], arrays["diel_y"], arrays["diel_z"]
+    kappa = arrays["kappa"]
+    x_area = hy * hz / hx
+    y_area = hx * hz / hy
+    z_area = hx * hy / hz
+    volume = hx * hy * hz
+    cxp = ex[1:-1, 1:-1, 1:-1] * x_area
+    cxm = ex[:-2, 1:-1, 1:-1] * x_area
+    cyp = ey[1:-1, 1:-1, 1:-1] * y_area
+    cym = ey[1:-1, :-2, 1:-1] * y_area
+    czp = ez[1:-1, 1:-1, 1:-1] * z_area
+    czm = ez[1:-1, 1:-1, :-2] * z_area
+    diagonal = cxp + cxm + cyp + cym + czp + czm
+    diagonal = diagonal + float(packet["zkappa2"]) * kappa[1:-1, 1:-1, 1:-1] * volume
+    return (dims, arrays, volume, diagonal, cxp, cxm, cyp, cym, czp, czm)
+
+
+def _apply_lpbe_operator(values, diagonal, cxp, cxm, cyp, cym, czp, czm):
+    """Apply the matrix-free interior LPBE operator to a 3-D array."""
+    result = diagonal * values
+    result[:-1, :, :] -= cxp[:-1, :, :] * values[1:, :, :]
+    result[1:, :, :] -= cxm[1:, :, :] * values[:-1, :, :]
+    result[:, :-1, :] -= cyp[:, :-1, :] * values[:, 1:, :]
+    result[:, 1:, :] -= cym[:, 1:, :] * values[:, :-1, :]
+    result[:, :, :-1] -= czp[:, :, :-1] * values[:, :, 1:]
+    result[:, :, 1:] -= czm[:, :, 1:] * values[:, :, :-1]
+    return result
+
+
+def _solve_lpbe_rhs(rhs, diagonal, cxp, cxm, cyp, cym, czp, czm,
+                    relative_tolerance, max_iterations):
+    """Solve one interior LPBE right-hand side with the primal PCG contract."""
+    solution = np.zeros_like(rhs, dtype=np.float64)
+    residual = rhs.copy()
+    rhs_norm = float(np.linalg.norm(rhs.ravel()))
+    scale = max(rhs_norm, np.finfo(np.float64).tiny)
+    relative = float(np.linalg.norm(residual.ravel())) / scale
+    history = [relative]
+    if relative <= float(relative_tolerance):
+        return solution, 0, relative, history
+    preconditioned = residual / diagonal
+    direction = preconditioned.copy()
+    rho = float(np.vdot(residual, preconditioned))
+    for iterations in range(1, int(max_iterations) + 1):
+        product = _apply_lpbe_operator(values=direction, diagonal=diagonal,
+                                       cxp=cxp, cxm=cxm, cyp=cyp, cym=cym,
+                                       czp=czp, czm=czm)
+        denominator = float(np.vdot(direction, product))
+        if not math.isfinite(denominator) or denominator <= 0.0:
+            raise ArithmeticError("PCG tangent solve lost positive definiteness")
+        alpha = rho / denominator
+        solution += alpha * direction
+        residual -= alpha * product
+        relative = float(np.linalg.norm(residual.ravel())) / scale
+        history.append(relative)
+        if relative <= float(relative_tolerance):
+            return solution, iterations, relative, history
+        preconditioned = residual / diagonal
+        next_rho = float(np.vdot(residual, preconditioned))
+        direction = preconditioned + (next_rho / rho) * direction
+        rho = next_rho
+    raise ArithmeticError("PCG tangent solve failed to converge")
+
+
+def solve_lpbe_jvp(packet, charge_tangent):
+    """Return an energy JVP for the bounded APBS-style LPBE packet.
+
+    The differentiation coordinate is the flat ``charge`` array in the exact
+    ``i * ny * nz + j * nz + k`` order accepted by :func:`solve_lpbe`.  The
+    packet's dielectric maps, ``kappa``, ``zmagic``, spacing, temperature and
+    boundary potential are held fixed.  ``charge_tangent`` is a same-shape
+    directional perturbation; boundary charge entries contribute only to the
+    direct energy term because boundary potentials are prescribed.  The
+    interior tangent potential is obtained by solving the linearized finite
+    volume system with the same matrix-free Jacobi-PCG route as the primal.
+
+    The return object contains the original ``energy_kj_mol`` and complete
+    ``potential`` from :func:`solve_lpbe`, plus ``jvp_kj_mol`` for this one
+    direction.  This is a package-local forward sensitivity API, not a claim
+    that APBS itself supplies automatic differentiation; it does not import,
+    execute, or depend on APBS and does not differentiate map construction,
+    molecular surfaces, nonlinear PB solves, or geometry/PQR parameters.
+    """
+    dims, arrays, volume, diagonal, cxp, cxm, cyp, cym, czp, czm = _assemble_lpbe_operator(packet)
+    tangent = np.asarray(charge_tangent, dtype=np.float64)
+    if tangent.ndim != 1 or tangent.size != _grid_size(dims):
+        raise ValueError("charge_tangent must be a flat grid array matching charge")
+    if not np.all(np.isfinite(tangent)):
+        raise ValueError("charge_tangent contains a non-finite value")
+
+    primal = solve_lpbe(packet)
+    tangent_grid = tangent.reshape(tuple(dims))
+    tangent_rhs = (tangent_grid[1:-1, 1:-1, 1:-1] *
+                   float(packet["zmagic"]) * volume)
+    tangent_solution, tangent_iterations, tangent_relative, tangent_history = _solve_lpbe_rhs(
+        tangent_rhs, diagonal, cxp, cxm, cyp, cym, czp, czm,
+        packet["relative_tolerance"], packet["max_iterations"])
+    tangent_potential = np.zeros(tuple(dims), dtype=np.float64)
+    tangent_potential[1:-1, 1:-1, 1:-1] = tangent_solution
+    charge = arrays["charge"]
+    potential = np.asarray(primal["potential"], dtype=np.float64).reshape(tuple(dims))
+    thermal = KB_SI * float(packet["temperature"]) * 1.0e-3 * NA
+    direct = float(np.sum(tangent_grid * potential))
+    induced = float(np.sum(charge * tangent_potential))
+    jvp = 0.5 * (direct + induced) * volume * thermal
+    return {
+        "schema": "algobridge-pdb2pqr-lpbe-jvp-v1",
+        "dims": dims,
+        "wrt": "charge",
+        "direction": tangent.tolist(),
+        "potential": primal["potential"],
+        "energy_kj_mol": primal["energy_kj_mol"],
+        "jvp_kj_mol": float(jvp),
+        "tangent_diagnostics": {
+            "converged": True,
+            "iterations": tangent_iterations,
+            "relative_residual": tangent_relative,
+            "residual_history": tangent_history,
         },
     }
